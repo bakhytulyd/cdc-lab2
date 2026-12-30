@@ -1,10 +1,12 @@
-"""One node: chat with logical clocks (Parts 1-3) and a replicated key-value store (Part 4)."""
+"""One node: chat with logical clocks (Parts 1-3) a replicated key-value store (Part 4)
+and Chandy-Lamport snapshots (Part 6)."""
 import http.client
 import json
 import os
 import queue
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
@@ -22,6 +24,9 @@ waiting = []                                    # messages that arrived before s
 
 store = {}                                      # key -> list of concurrent versions {"value", "vc"}
 writes = {}                                     # key -> highest own counter used for this key
+
+balance = 1000
+snapshots = {}                                  # id -> what this node recorded
 
 outbox = {p: queue.Queue() for p in PEER_ADDR}  # one FIFO channel to every peer
 next_seq = {p: 0 for p in PEER_ADDR}            # last number given to a packet for that peer
@@ -136,7 +141,48 @@ def on_kv(peer, data):
     add_version(data["key"], data["version"])
 
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+# ---------- bank and snapshot ----------
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        if to not in PEER_ADDR or type(amount) is not int or not 0 < amount <= balance:
+            return False
+        balance -= amount
+        send(to, "money", amount)
+        return True
+
+
+def on_money(peer, amount):
+    global balance
+    balance += amount
+    for snap in snapshots.values():
+        if peer in snap["recording"]:           # sent before the sender's marker: it was in flight
+            snap["in_flight"][peer].append(amount)
+
+
+def record(sid):
+    """Record our balance, start recording all incoming channels and send markers."""
+    snapshots[sid] = {"balance": balance, "in_flight": {p: [] for p in PEER_ADDR}, "recording": set(PEER_ADDR)}
+    broadcast("marker", sid)
+
+
+def on_marker(peer, sid):
+    if sid not in snapshots:
+        record(sid)
+    snapshots[sid]["recording"].discard(peer)   # this channel is complete
+
+
+def snapshot_state(sid):
+    with lock:
+        snap = snapshots.get(sid)
+        if snap is None:
+            return None
+        return {"done": not snap["recording"], "balance": snap["balance"],
+                "in_flight": {p: list(x) for p, x in snap["in_flight"].items()}}
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 # ---------- HTTP ----------
@@ -166,12 +212,31 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(store.get(self.path[4:], []))
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            with lock:
+                amount = balance
+            return self.reply(200, {"balance": amount})
+        if self.path.startswith("/snapshot/"):
+            state = snapshot_state(self.path[len("/snapshot/"):])
+            if state is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+            return self.reply(200, state)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
+        if self.path == "/transfer":
+            request = self.body()
+            if not transfer(request["to"], request["amount"]):
+                return self.reply(400, {"error": "bad transfer"})
+            return self.reply(200, {"ok": True})
+        if self.path == "/snapshot":
+            sid = uuid.uuid4().hex
+            with lock:
+                record(sid)
+            return self.reply(200, {"id": sid})
         if self.path == "/internal":
             receive(self.body())
             return self.reply(200, {"ok": True})
